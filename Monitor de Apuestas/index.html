@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Monitor de Apuestas Seguras</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --text: #f8fafc;
+      --muted: #94a3b8; --accent: #22c55e; --warn: #f59e0b; --border: #334155;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
+    .container { max-width: 1100px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 16px; background: var(--card); padding: 16px 20px;
+      border-radius: 10px; border: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 1.2rem; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    input, select, button {
+      background: #0f172a; color: var(--text); border: 1px solid var(--border);
+      padding: 8px 12px; border-radius: 6px; font-size: 0.9rem;
+    }
+    button { background: var(--accent); color: #052e16; font-weight: 700; border: none; cursor: pointer; }
+    .status { font-size: 0.85rem; color: var(--muted); margin-bottom: 10px; }
+    .debug {
+      background: #111827; border: 1px dashed var(--warn); color: #fde68a;
+      padding: 10px 14px; border-radius: 8px; font-size: 0.82rem; margin-bottom: 14px;
+      white-space: pre-wrap; display: none;
+    }
+    table {
+      width: 100%; border-collapse: collapse; background: var(--card);
+      border-radius: 10px; overflow: hidden; border: 1px solid var(--border);
+    }
+    th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
+    th { background: #0f172a; color: var(--muted); }
+    .badge { background: rgba(34, 197, 94, 0.15); color: var(--accent); padding: 4px 8px; border-radius: 6px; font-weight: 600; }
+    .num { text-align: center; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Apuestas Seguras · Conversor Automático</h1>
+        <small style="color: var(--muted);">Fuente: footballpredictions.net/es/apuestas-seguras</small>
+      </div>
+      <div class="controls">
+        <input type="text" id="filtroFecha" placeholder="Filtrar (vacío = todos)" />
+        <select id="autoRefresh">
+          <option value="0">Auto-actualizar: Manual</option>
+          <option value="300000">Cada 5 min</option>
+          <option value="900000" selected>Cada 15 min</option>
+          <option value="1800000">Cada 30 min</option>
+        </select>
+        <button onclick="cargarDatos()">Actualizar ahora</button>
+      </div>
+    </header>
+
+    <div class="status" id="estado">Cargando...</div>
+    <div class="debug" id="debugBox"></div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Fecha / Hora</th>
+          <th>Partido</th>
+          <th>Pronóstico</th>
+          <th class="num">Fraccional</th>
+          <th class="num">Decimal</th>
+          <th class="num">Americano</th>
+          <th class="num">Prob. Implícita</th>
+        </tr>
+      </thead>
+      <tbody id="tablaCuerpo">
+        <tr><td colspan="7" style="text-align:center; color: var(--muted);">Esperando datos...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <script>
+    let datosGuardados = [];
+    let intervalo = null;
+
+    function mostrarDebug(msg) {
+      const box = document.getElementById("debugBox");
+      box.style.display = "block";
+      box.textContent = msg;
+    }
+
+    function ocultarDebug() {
+      const box = document.getElementById("debugBox");
+      box.style.display = "none";
+      box.textContent = "";
+    }
+
+    function convertirMomios(fracStr) {
+      if (!fracStr || !fracStr.includes("/")) return { dec: "—", amer: "—", prob: "—" };
+      const [num, den] = fracStr.split("/").map(Number);
+      if (!num || !den) return { dec: "—", amer: "—", prob: "—" };
+      const decVal = 1 + (num / den);
+      const amerVal = decVal >= 2
+        ? `+${Math.round((decVal - 1) * 100)}`
+        : `${Math.round(-100 / (decVal - 1))}`;
+      return {
+        dec: decVal.toFixed(2),
+        amer: amerVal,
+        prob: `${((1 / decVal) * 100).toFixed(1)}%`
+      };
+    }
+
+    async function obtenerHTML() {
+      const res = await fetch("/.netlify/functions/apuestas");
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} desde Netlify Function`);
+      }
+      return await res.text();
+    }
+
+    function parsearPartidos(htmlString) {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(htmlString, "text/html");
+      doc.querySelectorAll("script, style, noscript").forEach(el => el.remove());
+
+      const rawText = doc.body ? (doc.body.textContent || "") : "";
+      const lineas = rawText.split(/\r?\n/).map(l => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+
+      const resultados = [];
+      for (let i = 0; i < lineas.length; i++) {
+        const esPronostico = /a ganar$/i.test(lineas[i]) || /\bganar\b/i.test(lineas[i]);
+        if (!esPronostico || lineas[i].length > 60) continue;
+
+        const pronostico = lineas[i].replace(/^[^\wÁÉÍÓÚáéíóúÑñ]+/, "").trim();
+
+        let fechaHora = "";
+        let idxFecha = -1;
+        for (let j = i - 1; j >= Math.max(0, i - 10); j--) {
+          if (/\d+\s+de\s+[a-z]+\.?\s+\d{1,2}:\d{2}/i.test(lineas[j])) {
+            fechaHora = lineas[j];
+            idxFecha = j;
+            break;
+          }
+        }
+        if (!fechaHora) continue;
+
+        let partido = "Partido no identificado";
+        if (idxFecha >= 2) {
+          const antes = lineas.slice(Math.max(0, idxFecha - 6), idxFecha)
+            .filter(x => !/previa|más|\d+h\s+\d+m/i.test(x) && x.length < 45);
+          const unicos = [...new Set(antes)];
+          if (unicos.length >= 2) {
+            partido = `${unicos[unicos.length - 2]} vs. ${unicos[unicos.length - 1]}`;
+          }
+        }
+
+        let fraccional = "";
+        for (let k = i + 1; k < Math.min(lineas.length, i + 18); k++) {
+          if (/a ganar$/i.test(lineas[k])) break;
+          const m = lineas[k].match(/\b(\d+\/\d+)\b/);
+          if (m) {
+            fraccional = m[1];
+            break;
+          }
+        }
+
+        const conv = convertirMomios(fraccional);
+        resultados.push({
+          fechaHora,
+          partido,
+          pronostico,
+          fraccional: fraccional || "—",
+          decimal: conv.dec,
+          americano: conv.amer,
+          probabilidad: conv.prob
+        });
+      }
+
+      return { resultados, totalLineas: lineas.length, muestra: lineas.slice(0, 15).join(" | ") };
+    }
+
+    function renderizarTabla() {
+      const filtro = document.getElementById("filtroFecha").value.toLowerCase().trim();
+      const tbody = document.getElementById("tablaCuerpo");
+
+      const filtrados = datosGuardados.filter(item =>
+        !filtro ||
+        item.fechaHora.toLowerCase().includes(filtro) ||
+        item.partido.toLowerCase().includes(filtro) ||
+        item.pronostico.toLowerCase().includes(filtro)
+      );
+
+      if (filtrados.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: var(--muted);">
+          No se encontraron partidos (Total cargados: ${datosGuardados.length}). Revisa el cuadro de diagnóstico si aparece arriba.
+        </td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = filtrados.map(item => `
+        <tr>
+          <td>${item.fechaHora}</td>
+          <td><strong>${item.partido}</strong></td>
+          <td><span class="badge">${item.pronostico}</span></td>
+          <td class="num">${item.fraccional}</td>
+          <td class="num"><strong>${item.decimal}</strong></td>
+          <td class="num"><strong>${item.americano}</strong></td>
+          <td class="num">${item.probabilidad}</td>
+        </tr>
+      `).join("");
+    }
+
+    async function cargarDatos() {
+      const estado = document.getElementById("estado");
+      ocultarDebug();
+      estado.textContent = "Consultando vía Netlify Function...";
+      try {
+        const html = await obtenerHTML();
+        if (!html || html.length < 500) {
+          throw new Error(`Respuesta demasiado corta (${html.length} caracteres).`);
+        }
+        const parsed = parsearPartidos(html);
+        datosGuardados = parsed.resultados;
+        renderizarTabla();
+        estado.textContent = `Actualizado ${new Date().toLocaleTimeString()} · ${datosGuardados.length} partidos detectados (${parsed.totalLineas} líneas).`;
+
+        if (datosGuardados.length === 0) {
+          mostrarDebug(`Se recibió HTML (${html.length} chars), pero 0 partidos coincidieron.\nMuestra de texto: ${parsed.muestra}`);
+        }
+      } catch (err) {
+        datosGuardados = [];
+        renderizarTabla();
+        estado.textContent = "Error al cargar datos.";
+        mostrarDebug(`Detalle del error: ${err.message}`);
+      }
+    }
+
+    document.getElementById("filtroFecha").addEventListener("input", renderizarTabla);
+    document.getElementById("autoRefresh").addEventListener("change", (e) => {
+      if (intervalo) clearInterval(intervalo);
+      const ms = Number(e.target.value);
+      if (ms > 0) intervalo = setInterval(cargarDatos, ms);
+    });
+
+    cargarDatos();
+    intervalo = setInterval(cargarDatos, 900000);
+  </script>
+</body>
+</html>

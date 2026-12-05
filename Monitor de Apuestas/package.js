@@ -1,0 +1,8 @@
+{
+  "name": "monitor-apuestas-seguras",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "echo Static site ready"
+  }
+}
